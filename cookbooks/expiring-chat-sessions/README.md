@@ -20,9 +20,9 @@ Before you start, confirm you have:
 
 | Component | Requirement |
 |-----------|-------------|
-| Python | 3.10 or newer |
+| Python | 3.11 or newer |
 | [uv](https://docs.astral.sh/uv/) | Installed (repo uses `uv run` for cookbook scripts) |
-| Aerospike Database | Running and reachable on port 3000 (local or remote) |
+| Aerospike Database | Server 8.2.0+ (including Community Edition), reachable on port 3000; TTL enabled |
 | This repo | Cloned; dependencies installed with `uv sync` from the repo root |
 
 No LLM API keys are required. The agent uses LangChain's `FakeListChatModel` for
@@ -53,7 +53,7 @@ File map for `demo.py` (helps when following Steps 4–9):
 ```text
 demo.py
 ├── Constants:  AEROSPIKE_HOST, CHAT_TTL_MINUTES, THREAD_ID, ...
-├── Step 4:  _connect() -> Iterator[SyncSession]
+├── Step 4:  _connect() -> Iterator[Session]
 ├── Step 5:  _build_checkpointer(session) -> AerospikeSaver
 ├── Step 7:  _checkpoint_ttl_seconds(saver, session, config) -> int | None
 ├── Step 6:  _say(graph, config, text) -> int
@@ -175,8 +175,8 @@ Aerospike server. Connection settings live as typed constants at the top of
 closed, and turn a connection failure into a clear, actionable message.
 
 ```python
-from aerospike_sdk import Behavior, SyncSession
-from aerospike_sdk.sync import ClusterDefinition
+from aerospike_sdk import Behavior
+from aerospike_sdk.sync import ClusterDefinition, Session
 
 AEROSPIKE_HOST: str = "127.0.0.1"
 AEROSPIKE_PORT: int = 3000
@@ -184,7 +184,7 @@ AEROSPIKE_NAMESPACE: str = "test"
 
 
 @contextmanager
-def _connect() -> Iterator[SyncSession]:
+def _connect() -> Iterator[Session]:
     cluster = ClusterDefinition(AEROSPIKE_HOST, AEROSPIKE_PORT).connect()
     try:
         yield cluster.create_session(Behavior.DEFAULT)
@@ -210,7 +210,7 @@ CHAT_TTL_MINUTES: int = 1
 CHAT_REFRESH_ON_READ: bool = False
 
 
-def _build_checkpointer(session: SyncSession) -> AerospikeSaver:
+def _build_checkpointer(session: Session) -> AerospikeSaver:
     return AerospikeSaver(
         session=session,
         namespace=AEROSPIKE_NAMESPACE,
@@ -281,7 +281,7 @@ from aerospike_sdk.exceptions import RecordNotFoundError
 
 def _checkpoint_ttl_seconds(
     saver: AerospikeSaver,
-    session: SyncSession,
+    session: Session,
     config: RunnableConfig,
 ) -> int | None:
     tpl = saver.get_tuple(config)

@@ -4,7 +4,7 @@ name = "aerospike-langgraph"
 # release version because the workspace packages are released together.
 version = "0.3.0"
 description = "Monorepo root for the aerospike-langgraph packages"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 dependencies = [
   "langgraph-checkpoint-aerospike",
@@ -31,7 +31,7 @@ langgraph-store-aerospike = { workspace = true }
 
 # Ruff: linter and formatter.
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 extend-exclude = [".venv", "dist", "build"]
 
@@ -56,7 +56,7 @@ ignore = [
 
 # Mypy: static type checker.
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 # Both packages share the `langgraph.*` namespace (PEP 420).
 mypy_path = "packages/langgraph-checkpoint-aerospike:packages/langgraph-store-aerospike"
 files = [
@@ -79,7 +79,7 @@ ignore_errors = true
 
 # NumPy is a transitive dependency we never use directly. Its bundled stubs
 # (numpy 2.5+, installed on Python >= 3.12) use PEP 695 `type` statements that
-# mypy rejects under `python_version = "3.10"`. Skip following into it so our
+# mypy rejects under `python_version = "3.11"`. Skip following into it so our
 # type-check result doesn't depend on which numpy the interpreter resolved.
 [[tool.mypy.overrides]]
 module = ["numpy", "numpy.*"]

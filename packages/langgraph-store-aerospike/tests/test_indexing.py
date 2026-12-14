@@ -50,8 +50,7 @@ def test_construction_creates_prefix_and_suffix_indexes():
     _store, session, _query = _mock_store()
     index_builder = session.index.return_value
     created_bins = {
-        call.kwargs.get("bin_name") or call.args[0]
-        for call in index_builder.on_bin.call_args_list
+        call.kwargs.get("bin_name") or call.args[0] for call in index_builder.on_bin.call_args_list
     }
     assert created_bins == {"ns_prefixes", "ns_suffixes"}
 

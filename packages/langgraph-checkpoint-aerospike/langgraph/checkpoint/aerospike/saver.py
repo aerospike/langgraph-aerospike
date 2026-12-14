@@ -6,7 +6,7 @@ import contextlib
 import logging
 import warnings
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from aerospike_sdk import (
@@ -16,9 +16,8 @@ from aerospike_sdk import (
     IndexAlreadyExistsError,
     Key,
     RecordNotFoundError,
-    SyncSession,
 )
-from aerospike_sdk.sync.cluster import Cluster
+from aerospike_sdk.sync import Cluster, Session
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
@@ -36,7 +35,7 @@ SEP = "|"
 
 
 def _now_utc() -> datetime:
-    return datetime.now(tz=timezone.utc)
+    return datetime.now(tz=UTC)
 
 
 def _aerospike_message(error: AerospikeError, prefix: str) -> str:
@@ -49,7 +48,7 @@ def _aerospike_message(error: AerospikeError, prefix: str) -> str:
 class AerospikeSaver(BaseCheckpointSaver):
     def __init__(
         self,
-        session: SyncSession,
+        session: Session,
         namespace: str = "test",
         set_cp: str = "lg_cp",
         set_writes: str = "lg_cp_w",
@@ -94,9 +93,13 @@ class AerospikeSaver(BaseCheckpointSaver):
         for set_name in (self.set_cp, self.set_writes, self.set_meta):
             index_name = f"{set_name}_thread_id_idx"
             with contextlib.suppress(IndexAlreadyExistsError):
-                self.session.index(dataset=DataSet.of(self.ns, set_name)).on_bin(
-                    "thread_id"
-                ).named(index_name).string().create()
+                (
+                    self.session.index(DataSet.of(self.ns, set_name))
+                    .on_bin("thread_id")
+                    .named(index_name)
+                    .string()
+                    .create()
+                )
 
     def close(self) -> None:
         """Close the underlying Aerospike cluster connection if this saver owns it."""
@@ -128,19 +131,19 @@ class AerospikeSaver(BaseCheckpointSaver):
 
     # ---------- keys ----------
     def _key_cp(self, thread_id: str, checkpoint_ns: str, checkpoint_id: str) -> Key:
-        return DataSet.of(
-            self.ns, self.set_cp
-        ).id(f"{thread_id}{SEP}{checkpoint_ns}{SEP}{checkpoint_id}")
+        return DataSet.of(self.ns, self.set_cp).id(
+            f"{thread_id}{SEP}{checkpoint_ns}{SEP}{checkpoint_id}"
+        )
 
     def _key_writes(self, thread_id: str, checkpoint_ns: str, checkpoint_id: str) -> Key:
-        return DataSet.of(
-            self.ns, self.set_writes
-        ).id(f"{thread_id}{SEP}{checkpoint_ns}{SEP}{checkpoint_id}")
+        return DataSet.of(self.ns, self.set_writes).id(
+            f"{thread_id}{SEP}{checkpoint_ns}{SEP}{checkpoint_id}"
+        )
 
     def _key_latest(self, thread_id: str, checkpoint_ns: str) -> Key:
-        return DataSet.of(
-            self.ns, self.set_meta
-        ).id(f"{thread_id}{SEP}{checkpoint_ns}{SEP}__latest__")
+        return DataSet.of(self.ns, self.set_meta).id(
+            f"{thread_id}{SEP}{checkpoint_ns}{SEP}__latest__"
+        )
 
     # ---------- aerospike io ----------
     def _ttl_seconds(self) -> int | None:
@@ -167,7 +170,9 @@ class AerospikeSaver(BaseCheckpointSaver):
         try:
             builder.execute()
         except AerospikeError as e:
-            raise RuntimeError(_aerospike_message(e, f"Aerospike put failed for {key.value}")) from e
+            raise RuntimeError(
+                _aerospike_message(e, f"Aerospike put failed for {key.value}")
+            ) from e
 
     def _get(self, key: Key) -> Any | None:
         try:
@@ -175,7 +180,9 @@ class AerospikeSaver(BaseCheckpointSaver):
         except RecordNotFoundError:
             return None
         except AerospikeError as e:
-            raise RuntimeError(_aerospike_message(e, f"Aerospike get failed for {key.value}")) from e
+            raise RuntimeError(
+                _aerospike_message(e, f"Aerospike get failed for {key.value}")
+            ) from e
 
         # The SDK sync fast-path ``session.get`` does not expose read policy
         # overrides, so sliding TTL is implemented as a follow-up ``touch``.
@@ -221,9 +228,9 @@ class AerospikeSaver(BaseCheckpointSaver):
         index, avoiding a single growing timeline record.
         """
         ds = DataSet.of(self.ns, self.set_cp)
-        stream = self.session.query(ds).where(
-            Exp.eq(Exp.string_bin("thread_id"), Exp.string_val(thread_id))
-        ).bins(["checkpoint_ns", "checkpoint_id", "ts"]).execute()
+        query = self.session.query(ds)
+        query.where(Exp.eq(Exp.string_bin("thread_id"), Exp.string_val(thread_id)))
+        stream = query.bins(["checkpoint_ns", "checkpoint_id", "ts"]).execute()
 
         pairs: list[tuple[str, str]] = []
         for result in stream:
@@ -455,19 +462,15 @@ class AerospikeSaver(BaseCheckpointSaver):
             pending_writes=pending_writes,
         )
 
-    def _batch_read_records(
-        self, keys: builtins.list[Any]
-    ) -> dict[str, Any]:
+    def _batch_read_records(self, keys: builtins.list[Any]) -> dict[str, Any]:
         """Batch-read ``keys`` and map them by ``key.value``."""
         by_key: dict[str, Any] = {}
         if not keys:
             return by_key
         try:
-            stream = self.session.query(keys_list=keys).execute()
+            stream = self.session.query(keys).execute()
         except AerospikeError as e:
-            raise RuntimeError(
-                _aerospike_message(e, "Aerospike batch read failed")
-            ) from e
+            raise RuntimeError(_aerospike_message(e, "Aerospike batch read failed")) from e
         for result in stream:
             # ``result.record.key`` is not populated on a key-read; use the
             # request key carried by ``result.key`` instead.
@@ -480,9 +483,9 @@ class AerospikeSaver(BaseCheckpointSaver):
         for set_name in (self.set_cp, self.set_writes, self.set_meta):
             ds = DataSet.of(self.ns, set_name)
             digests: builtins.list[bytes] = []
-            stream = self.session.query(ds).where(
-                Exp.eq(Exp.string_bin("thread_id"), Exp.string_val(thread_id))
-            ).with_no_bins().execute()
+            query = self.session.query(ds)
+            query.where(Exp.eq(Exp.string_bin("thread_id"), Exp.string_val(thread_id)))
+            stream = query.with_no_bins().execute()
             for result in stream:
                 if result.is_ok and result.record is not None:
                     digests.append(result.record.key.digest)

@@ -13,9 +13,8 @@ covers ``BaseCheckpointSaver``).
 
 Things deliberately NOT covered here:
 
-* Vector / embedding behavior. ``AerospikeStore`` explicitly raises
-  ``NotImplementedError`` when ``query=...`` is passed; that contract is
-  asserted in ``test_aerospike_rejects_semantic_search``.
+* Vector ranking and embedding storage, covered by ``test_vector_search.py``.
+  The adapter's rejection of raw text queries is tested here separately.
 * ``AsyncBatchedBaseStore`` machinery (cancellation, deduplication,
   background-task resilience). Those upstream tests exercise the async
   batching layer itself, not the BaseStore contract that adapters must

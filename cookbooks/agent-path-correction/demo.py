@@ -28,9 +28,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
 
-from aerospike_sdk import Behavior, SyncSession
+from aerospike_sdk import Behavior
 from aerospike_sdk.exceptions import AerospikeError
-from aerospike_sdk.sync import ClusterDefinition
+from aerospike_sdk.sync import ClusterDefinition, Session
 from agent import build_support_graph
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -73,7 +73,7 @@ def _pause() -> None:
 
 # === Step 6: Connect to Aerospike ===
 @contextmanager
-def _connect() -> Iterator[SyncSession]:
+def _connect() -> Iterator[Session]:
     """Open an Aerospike SDK session, guaranteeing it is closed afterwards."""
     try:
         cluster = ClusterDefinition(AEROSPIKE_HOST, AEROSPIKE_PORT).connect()
@@ -90,8 +90,8 @@ def _connect() -> Iterator[SyncSession]:
 
 
 # === Step 7: Build the checkpointer ===
-def _build_checkpointer(session: SyncSession) -> AerospikeSaver:
-    """Create an AerospikeSaver. No TTL here -- we want the history to persist."""
+def _build_checkpointer(session: Session) -> AerospikeSaver:
+    """Use no saver TTL override; history persists only with namespace default-ttl=0."""
     return AerospikeSaver(session=session, namespace=AEROSPIKE_NAMESPACE)
 
 

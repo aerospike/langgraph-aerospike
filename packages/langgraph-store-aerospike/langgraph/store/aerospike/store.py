@@ -2,11 +2,12 @@ import asyncio
 import contextlib
 import warnings
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from aerospike_sdk import (
     AerospikeError,
+    BinDataType,
     CollectionIndexType,
     DataSet,
     Exp,
@@ -15,9 +16,10 @@ from aerospike_sdk import (
     ListReturnType,
     MapReturnType,
     RecordNotFoundError,
-    SyncSession,
+    Vector,
+    VectorDistanceMetric,
 )
-from aerospike_sdk.operations_shared import ExpOperation, ExpReadFlags, Operation
+from aerospike_sdk.sync import Session
 
 # `Result`, `SearchItem`, and `TTLConfig` are part of the documented public
 # surface of `langgraph.store.base` (they appear in `BaseStore` method
@@ -45,7 +47,7 @@ _EMBEDDING_KEY = "__embedding__"
 
 
 def _now_utc() -> datetime:
-    return datetime.now(tz=timezone.utc)
+    return datetime.now(tz=UTC)
 
 
 def _parse_datetime(value: Any) -> datetime:
@@ -89,7 +91,7 @@ class AerospikeStore(BaseStore):
 
     def __init__(
         self,
-        session: SyncSession,
+        session: Session,
         namespace: str = "langgraph",
         set: str = "store",
         ttl_config: TTLConfig | None = None,
@@ -129,9 +131,14 @@ class AerospikeStore(BaseStore):
             ("ns_suffixes", f"{self.set}_ns_suffixes_idx"),
         ):
             with contextlib.suppress(IndexAlreadyExistsError):
-                self.session.index(dataset=ds).on_bin(bin_name).named(
-                    index_name
-                ).collection(CollectionIndexType.LIST).string().create()
+                (
+                    self.session.index(ds)
+                    .on_bin(bin_name)
+                    .named(index_name)
+                    .collection(CollectionIndexType.LIST)
+                    .string()
+                    .create()
+                )
 
     # --------------- Aerospike helper functions ------------------
 
@@ -214,31 +221,24 @@ class AerospikeStore(BaseStore):
         query = self.session.query(self._dataset())
         where_expr = self._combined_where_expr(predicate, exprs)
         if where_expr is not None:
-            query = query.where(where_expr)  # type: ignore[assignment]
+            query.where(where_expr)
         stream = query.execute()
-        return [
-            result.record
-            for result in stream
-            if result.is_ok and result.record is not None
-        ]
+        return [result.record for result in stream if result.is_ok and result.record is not None]
 
     def _build_read_policy_for_refresh(self, refresh_ttl: bool | None) -> int | None:
         """Return the configured TTL in seconds for a read refresh, or ``None``."""
-        if refresh_ttl:
-            return self._ttl_seconds()
-        if self.ttl_config is not None and self.ttl_config.get("refresh_on_read"):
-            return self._ttl_seconds()
-        return None
+        if refresh_ttl is None and self.ttl_config is not None:
+            refresh_ttl = self.ttl_config.get("refresh_on_read")
+        return self._ttl_seconds() if refresh_ttl else None
 
     def _ttl_seconds(self) -> int | None:
         """Configured default TTL in seconds, or ``None`` when unset/non-positive."""
         if self.ttl_config is None:
             return None
         minutes = self.ttl_config.get("default_ttl")
-        if minutes is None:
+        if minutes is None or minutes <= 0:
             return None
-        seconds = int(minutes) * 60
-        return seconds if seconds > 0 else None
+        return max(1, int(minutes * 60))
 
     @staticmethod
     def _get_type_result(value: Any):
@@ -271,42 +271,11 @@ class AerospikeStore(BaseStore):
 
         return ops[operator](bin_expr, value_expr)
 
-    # Metric name -> (Exp distance-expression builder, sort order for "best
-    # first"). Cosine similarity and dot product rank higher-is-closer;
-    # squared euclidean distance ranks lower-is-closer.
-    _VECTOR_METRICS: dict[str, tuple[str, str]] = {
-        "cosine": ("cosine_similarity", "desc"),
-        "euclidean": ("euclidean_squared_distance", "asc"),
-        "dotproduct": ("dot_product", "desc"),
+    _VECTOR_METRICS = {
+        "cosine": VectorDistanceMetric.COSINE_SIMILARITY,
+        "euclidean": VectorDistanceMetric.EUCLIDEAN_SQUARED,
+        "dotproduct": VectorDistanceMetric.DOT_PRODUCT,
     }
-
-    def _build_vector_distance_expr(self, query_vector: list, metric: str = "cosine") -> Any:
-        """Build a server-side vector distance expression for ``metric``.
-
-        Requires an ``aerospike-sdk`` build and Aerospike Server with vector
-        support. The returned expression is meant to be projected via
-        ``.with_op_projection(ExpOperation.read(...))`` and ranked with
-        ``.order_by(...).top_k(...)`` -- see
-        ``_handle_vector_search``.
-
-        Args:
-            query_vector: List of floats representing the query embedding
-            metric: One of "cosine", "euclidean", "dotproduct"
-
-        Returns:
-            An Aerospike expression for computing distance
-        """
-        from aerospike_sdk import Vector
-
-        if metric not in self._VECTOR_METRICS:
-            raise ValueError(
-                f"Unsupported distance metric: {metric}. "
-                f"Choose from: {list(self._VECTOR_METRICS.keys())}"
-            )
-
-        exp_fn_name, _ = self._VECTOR_METRICS[metric]
-        distance_fn = getattr(Exp, exp_fn_name)
-        return distance_fn(Vector(query_vector), Exp.vector_bin("embedding"))
 
     def _build_path_filter(
         self, path: NamespacePath, bin_name: str, is_suffix: bool = False
@@ -314,9 +283,7 @@ class AerospikeStore(BaseStore):
         """Build a list of expressions to handle wildcards in a NamespacePath."""
         conditions = []
         path_len = len(path)
-        conditions.append(
-            Exp.ge(Exp.list_size(Exp.list_bin(bin_name), ()), Exp.val(path_len))
-        )
+        conditions.append(Exp.ge(Exp.list_size(Exp.list_bin(bin_name), ()), Exp.val(path_len)))
         for i, token in enumerate(path):
             if token == "*":
                 continue
@@ -391,26 +358,17 @@ class AerospikeStore(BaseStore):
                 ) from e
             return
 
-        # Extract embedding if present (requires an Aerospike build with vector support).
+        # Extract embedding if present (requires Aerospike Server 8.2.1+).
         # ``PutOp`` is immutable, so strip the embedding key into a local copy
         # rather than mutating ``op.value``.
         value = op.value
         embedding = None
+        clear_embedding = False
         if isinstance(value, dict) and _EMBEDDING_KEY in value:
             embedding = value.get(_EMBEDDING_KEY)
+            clear_embedding = embedding is None
             # Remove the embedding key from the stored value to avoid duplication.
             value = {k: v for k, v in value.items() if k != _EMBEDDING_KEY}
-
-        # `op.ttl` has already been resolved by `BaseStore.put` via
-        # `_ensure_ttl(ttl_config, ttl)`, so it is either `None` (no TTL
-        # configured / caller asked for "no expiration") or a positive float
-        # in minutes. We map `None` to Aerospike's "never expire" sentinel
-        # (-1) so behavior is deterministic regardless of the namespace's
-        # default-ttl.
-        if op.ttl is None:
-            time_to_live: int = -1
-        else:
-            time_to_live = -1 if op.ttl < 0 else int(op.ttl * 60)
 
         # `created_at` / `updated_at` live in a `meta` Map bin so we can
         # use `map_insert_items(..., no_fail=True)` for `created_at`: the
@@ -427,14 +385,17 @@ class AerospikeStore(BaseStore):
         builder.bin("meta").map_upsert_items({"updated_at": now})
 
         if embedding is not None:
-            from aerospike_sdk import Vector
+            builder.bin("embedding").set_to(Vector(list(embedding)))
+        elif clear_embedding:
+            builder.bin("embedding").remove()
 
-            builder.bin("embedding").set_to_vector(Vector(list(embedding)))
-
-        if time_to_live < 0:
+        # `BaseStore.put` resolves TTL defaults in minutes. Keep None and
+        # negative TTLs non-expiring; clamp nonnegative TTLs to at least
+        # one second because Aerospike interprets 0 as the namespace default.
+        if op.ttl is None or op.ttl < 0:
             builder = builder.never_expire()
         else:
-            builder = builder.expire_record_after_seconds(time_to_live)
+            builder = builder.expire_record_after_seconds(max(1, int(op.ttl * 60)))
 
         try:
             builder.execute()
@@ -494,10 +455,14 @@ class AerospikeStore(BaseStore):
         if not ops:
             return {}
 
-        ds = self._dataset()
-        keys = [ds.id(self._key(op.namespace, op.key)[2]) for op in ops]
+        # Send each key once, preserving the first op's refresh preference
+        # when multiple gets in the batch request the same record.
+        first_ops: dict[str, GetOp] = {}
+        for op in ops:
+            first_ops.setdefault(self._key(op.namespace, op.key)[2], op)
+        keys = self._dataset().ids(list(first_ops))
         try:
-            stream = self.session.query(keys_list=keys).execute()
+            stream = self.session.query(keys).execute()
         except AerospikeError as e:
             raise RuntimeError(_aerospike_message(e, "Aerospike batch get failed")) from e
 
@@ -507,7 +472,7 @@ class AerospikeStore(BaseStore):
             if not result.is_ok or result.record is None or result.key is None:
                 continue
             key_value = result.key.value
-            op = next(op for op in ops if self._key(op.namespace, op.key)[2] == key_value)
+            op = first_ops[key_value]
             item = self._record_to_item(result.record, op.namespace, op.key)
             by_key[key_value] = item
             refresh_seconds = self._build_read_policy_for_refresh(op.refresh_ttl)
@@ -516,21 +481,20 @@ class AerospikeStore(BaseStore):
 
         for refresh_seconds, touch_keys in touch_map.items():
             try:
-                self.session.touch(*touch_keys).expire_record_after_seconds(refresh_seconds).execute()
+                self.session.touch(*touch_keys).expire_record_after_seconds(
+                    refresh_seconds
+                ).execute()
             except RecordNotFoundError:
                 pass
             except AerospikeError as e:
-                raise RuntimeError(
-                    _aerospike_message(e, "Aerospike batch refresh failed")
-                ) from e
+                raise RuntimeError(_aerospike_message(e, "Aerospike batch refresh failed")) from e
 
         return by_key
 
     def _handle_search(self, op: SearchOp) -> list[SearchItem]:
         """Search items by namespace, scalar filter, or vector similarity.
 
-        For vector search (requires an ``aerospike-sdk`` build and Aerospike
-        Server with vector support):
+        For vector search (requires Aerospike Server 8.2.1+ on every node):
         - Pass embedding as op.query (list of floats)
         - OR pass {"embedding": [...], "metric": "cosine|euclidean|dotproduct"}
         - Ranking is pushed down server-side (see ``_handle_vector_search``);
@@ -543,19 +507,18 @@ class AerospikeStore(BaseStore):
         vector_query = None
         distance_metric = "cosine"
 
-        if raw_query:
-            if isinstance(raw_query, dict):
-                vector_query = raw_query.get("embedding")
-                if vector_query is None:
-                    raise ValueError("dict query must contain an 'embedding' key")
-                distance_metric = raw_query.get("metric", "cosine")
-            elif isinstance(raw_query, list):
-                vector_query = raw_query
-            else:
-                raise ValueError(
-                    f"Unsupported query type {type(raw_query)}: pass a list of floats "
-                    "or {'embedding': [...], 'metric': ...} for vector search."
-                )
+        if isinstance(raw_query, dict):
+            vector_query = raw_query.get("embedding")
+            if vector_query is None:
+                raise ValueError("dict query must contain a non-null 'embedding'")
+            distance_metric = raw_query.get("metric", "cosine")
+        elif isinstance(raw_query, list):
+            vector_query = raw_query
+        elif raw_query:
+            raise ValueError(
+                f"Unsupported query type {type(raw_query)}: pass a list of floats "
+                "or {'embedding': [...], 'metric': ...} for vector search."
+            )
 
         # Build expressions for namespace prefix and value filters
         exprs: list = []
@@ -565,11 +528,9 @@ class AerospikeStore(BaseStore):
             exprs.extend(self._build_filter_exprs_from_dict(op.filter))
 
         # Branch on vector vs scalar search
-        if vector_query:
-            # Requires an Aerospike build with vector support.
+        if vector_query is not None:
             return self._handle_vector_search(op, vector_query, distance_metric, exprs)
-        else:
-            return self._handle_scalar_search(op, exprs)
+        return self._handle_scalar_search(op, exprs)
 
     def _handle_scalar_search(self, op: SearchOp, exprs: list) -> list[SearchItem]:
         """Handle scalar (non-vector) search queries."""
@@ -594,7 +555,9 @@ class AerospikeStore(BaseStore):
             refresh_seconds = self._build_read_policy_for_refresh(op.refresh_ttl)
             if refresh_seconds is not None:
                 try:
-                    self.session.touch(record.key).expire_record_after_seconds(refresh_seconds).execute()
+                    self.session.touch(record.key).expire_record_after_seconds(
+                        refresh_seconds
+                    ).execute()
                 except RecordNotFoundError:
                     continue
                 except AerospikeError as e:
@@ -633,17 +596,9 @@ class AerospikeStore(BaseStore):
     ) -> list[SearchItem]:
         """Handle vector similarity search via server-side Top-K pushdown.
 
-        Requires an ``aerospike-sdk`` build and Aerospike Server with vector
-        support. Ranking is computed on the server: the distance expression
-        from ``_build_vector_distance_expr`` is projected into a named
-        result bin via ``.with_op_projection(ExpOperation.read(...))``, and
-        ``.order_by(...).top_k(...)`` performs the ``ORDER BY <distance>
-        LIMIT k`` pushdown (merged client-side only when a queried node
-        doesn't support it) -- see the SDK's "Vector bins and Top-K
-        queries" README section and ``examples/vector_topk_query.py``.
-        This is still a brute-force scan-and-rank over the queried set
-        (there is no ANN/HNSW index), just computed where the data lives
-        instead of after shipping every candidate record to the client.
+        Every node needs vector and Top-K support. Each node ranks its
+        matches by the projected score, and the SDK merges the ranked
+        results. There is no ANN index or unranked fallback.
 
         Args:
             op: SearchOp with namespace_prefix, filter, limit, offset, refresh_ttl
@@ -654,22 +609,14 @@ class AerospikeStore(BaseStore):
         Returns:
             List of SearchItem ranked by distance (with score field populated)
         """
-        try:
-            from aerospike_sdk import Order, OrderByType
-        except ImportError as exc:
-            raise ImportError(
-                "Vector search requires an Aerospike Python SDK build with "
-                "Top-K / vector support. Install the latest aerospike-sdk "
-                "release that includes it, or use the project's development "
-                "stack for preview builds."
-            ) from exc
-
-        if distance_metric not in self._VECTOR_METRICS:
-            raise ValueError(f"Unsupported metric: {distance_metric}")
-
-        distance_expr = self._build_vector_distance_expr(vector_query, distance_metric)
-        _, sort_direction = self._VECTOR_METRICS[distance_metric]
-        order = Order.DESC if sort_direction == "desc" else Order.ASC
+        if not isinstance(distance_metric, str) or distance_metric not in self._VECTOR_METRICS:
+            raise ValueError(
+                f"Unsupported metric: {distance_metric}. Choose from: {', '.join(self._VECTOR_METRICS)}"
+            )
+        metric = self._VECTOR_METRICS[distance_metric]
+        distance_expr = Exp.vector_distance(
+            metric, Vector(vector_query), Exp.vector_bin("embedding")
+        )
 
         # Top-K ranks and truncates server-side, so ask for exactly as many
         # ranked candidates as offset+limit needs (capped at the server's
@@ -683,39 +630,28 @@ class AerospikeStore(BaseStore):
 
         query = self.session.query(self._dataset())
         if where_expr is not None:
-            query = query.where(where_expr)  # type: ignore[assignment]
-        query = (
-            query.with_op_projection(
-                Operation.get_bin("namespace"),
-                Operation.get_bin("key"),
-                Operation.get_bin("value"),
-                Operation.get_bin("meta"),
-                # EVAL_NO_FAIL drops the "distance" bin instead of failing
-                # the whole query when a record's vector is missing,
-                # dimension-mismatched, or not a VECTOR particle.
-                ExpOperation.read("distance", distance_expr, ExpReadFlags.EVAL_NO_FAIL),
-            )
-            .order_by("distance", OrderByType.DOUBLE, order)
-            .top_k(top_k)
-        )
+            query.where(where_expr)
+        query.bin("namespace").get()
+        query.bin("key").get()
+        query.bin("value").get()
+        query.bin("meta").get()
+        query.bin("distance").select_from(distance_expr, ignore_eval_failure=True)
+        query.order_by("distance", BinDataType.DOUBLE, metric.nearest_order).top_k(top_k)
 
+        # Unknown distances (missing or incompatible vectors) rank last.
+        # Discard those rows before applying pagination to the ranked results.
+        ranked = []
         try:
-            stream = query.execute()
+            with query.execute() as stream:
+                for result in stream:
+                    record = result.record_or_raise()
+                    if "distance" in record.bins:
+                        ranked.append(record)
         except AerospikeError as e:
             raise RuntimeError(_aerospike_message(e, "Aerospike vector search failed")) from e
 
-        # top_k() results already arrive ranked best-first; only offset
-        # needs to be applied client-side.
-        ranked: list[Any] = [
-            result.record
-            for result in stream
-            if result.is_ok
-            and result.record is not None
-            and "distance" in result.record.bins
-        ][offset : offset + limit]
-
         out: list[SearchItem] = []
-        for record in ranked:
+        for record in ranked[offset : offset + limit]:
             bins = record.bins
             ns = tuple(bins.get("namespace", ()))
             key = bins.get("key")
@@ -727,7 +663,9 @@ class AerospikeStore(BaseStore):
             refresh_seconds = self._build_read_policy_for_refresh(op.refresh_ttl)
             if refresh_seconds is not None:
                 try:
-                    self.session.touch(record.key).expire_record_after_seconds(refresh_seconds).execute()
+                    self.session.touch(record.key).expire_record_after_seconds(
+                        refresh_seconds
+                    ).execute()
                 except RecordNotFoundError:
                     continue
                 except AerospikeError as e:
@@ -772,9 +710,7 @@ class AerospikeStore(BaseStore):
         try:
             records = self._run_query(predicate, exprs)
         except AerospikeError as e:
-            raise RuntimeError(
-                _aerospike_message(e, "Aerospike list_namespaces failed")
-            ) from e
+            raise RuntimeError(_aerospike_message(e, "Aerospike list_namespaces failed")) from e
 
         all_namespaces: set[tuple[str, ...]] = set()
         for record in records:

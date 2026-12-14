@@ -7,7 +7,7 @@ name = "langgraph-store-aerospike"
 version = "0.3.0"
 description = "Aerospike-based store base for LangGraph"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [
@@ -16,23 +16,15 @@ authors = [
 keywords = ["langgraph", "aerospike", "store"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Database",
 ]
-# `aerospike-sdk` here is the published PyPI release, which covers every
-# non-vector code path. Vector search (`store.search(query=...)`) additionally
-# needs `Vector`/`Exp.vector_bin`/Top-K support, which as of this writing only
-# exists on the unmerged `aie/vector` branch of
-# https://github.com/aerospike/aerospike-client-python-sdk - not on PyPI, so it
-# can't be pinned here (PyPI rejects direct URL/VCS references in published
-# metadata). Install that branch explicitly to use vector search; see
-# VECTOR_SEARCH.md.
 dependencies = [
   "langgraph>=1.0",
-  "aerospike-sdk>=0.9.0a5",
+  "aerospike-sdk==1.1.0",
 ]
 
 [project.optional-dependencies]

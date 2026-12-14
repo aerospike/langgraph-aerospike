@@ -22,9 +22,9 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from aerospike_sdk import Behavior, SyncSession
+from aerospike_sdk import Behavior
 from aerospike_sdk.exceptions import AerospikeError, RecordNotFoundError
-from aerospike_sdk.sync import ClusterDefinition
+from aerospike_sdk.sync import ClusterDefinition, Session
 from agent import build_chat_graph
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -53,7 +53,7 @@ def _hr(title: str) -> None:
 
 # === Step 4: Connect to Aerospike ===
 @contextmanager
-def _connect() -> Iterator[SyncSession]:
+def _connect() -> Iterator[Session]:
     """Open an Aerospike SDK session, guaranteeing it is closed afterwards."""
     try:
         cluster = ClusterDefinition(AEROSPIKE_HOST, AEROSPIKE_PORT).connect()
@@ -70,7 +70,7 @@ def _connect() -> Iterator[SyncSession]:
 
 
 # === Step 5: Configure the checkpointer with a TTL (the heart of the cookbook) ===
-def _build_checkpointer(session: SyncSession) -> AerospikeSaver:
+def _build_checkpointer(session: Session) -> AerospikeSaver:
     """Create an AerospikeSaver that applies a native TTL to every checkpoint."""
     return AerospikeSaver(
         session=session,
@@ -85,7 +85,7 @@ def _build_checkpointer(session: SyncSession) -> AerospikeSaver:
 # === Step 7: Read the TTL back off the stored checkpoint ===
 def _checkpoint_ttl_seconds(
     saver: AerospikeSaver,
-    session: SyncSession,
+    session: Session,
     config: RunnableConfig,
 ) -> int | None:
     """Read the raw TTL (seconds) Aerospike holds for the latest checkpoint.

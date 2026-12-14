@@ -28,12 +28,15 @@ Both demos use deterministic stubs instead of a live LLM. No API key is required
 To run a working demo in under five minutes:
 
 ```bash
-docker run -d --name aerospike -p 3000-3002:3000-3002 aerospike/aerospike-server
+docker run -d --name aerospike -p 3000:3000 --ulimit nofile=15000:15000 \
+  -e DEFAULT_TTL=30d -e STORAGE_GB=1 aerospike/aerospike-server:8.2.0.2
 uv sync
 uv run python cookbooks/expiring-chat-sessions/demo.py --skip-wait
 ```
 
-Aerospike Community Edition (the default Docker image above) is sufficient for all cookbooks.
+Aerospike Community Edition is sufficient for both cookbooks. For agent path
+correction, use the [Quickstart server setup](#1-start-aerospike) below so
+checkpoint history does not expire by default.
 
 ## Packages
 
@@ -44,9 +47,9 @@ Aerospike Community Edition (the default Docker image above) is sufficient for a
 
 ## Requirements
 
-- Python >= 3.10
-- Aerospike Server (or the [Docker image](https://hub.docker.com/_/aerospike))
-- `aerospike-sdk`
+- Python >= 3.11
+- Aerospike Server >= 8.2.0; [vector search](./packages/langgraph-store-aerospike/VECTOR_SEARCH.md) requires 8.2.1+ with vector and Top-K support on every node
+- `aerospike-sdk==1.1.0` (installed from PyPI with either package)
 - `langgraph` >= 1.0
 
 ## Quickstart
@@ -54,8 +57,12 @@ Aerospike Community Edition (the default Docker image above) is sufficient for a
 ### 1. Start Aerospike
 
 ```bash
-docker run -d --name aerospike -p 3000-3002:3000-3002 aerospike/aerospike-server
+docker run -d --name aerospike -p 3000:3000 --ulimit nofile=15000:15000 \
+  -e STORAGE_GB=1 aerospike/aerospike-server:8.2.0.2
 ```
+
+The image defaults to `default-ttl=0`, so checkpoints written without a saver
+TTL do not expire.
 
 ### 2. Install
 
@@ -129,6 +136,8 @@ Tests connect to a real Aerospike cluster. Defaults are `127.0.0.1:3000`, namesp
 | `AEROSPIKE_HOST`      | `127.0.0.1` |
 | `AEROSPIKE_PORT`      | `3000`      |
 | `AEROSPIKE_NAMESPACE` | `test`      |
+
+For the full suite, use the [vector-capable server image](./packages/langgraph-store-aerospike/VECTOR_SEARCH.md#prerequisites) and set `AEROSPIKE_REQUIRE_VECTORS=1` to fail rather than skip if the server is unavailable or lacks vector or Top-K support. CI requires both capabilities.
 
 If you have [uv](https://docs.astral.sh/uv/) installed, `uv sync` from the repo root replaces all of the above. The repo is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/), so it installs both packages in editable mode and pulls in dev dependencies.
 

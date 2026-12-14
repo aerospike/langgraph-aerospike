@@ -4,6 +4,8 @@ Store LangGraph state and data in Aerospike using the provided `AerospikeStore`.
 
 ## Installation
 
+Requires Python 3.11+ and Aerospike Server 8.2.0+. The package installs `aerospike-sdk==1.1.0` from PyPI. Vector search has additional server requirements (see below).
+
 ```bash
 pip install -U langgraph-store-aerospike
 ```
@@ -13,7 +15,8 @@ pip install -U langgraph-store-aerospike
 1. Bring up Aerospike locally using the prebuilt [Aerospike Docker Image](https://hub.docker.com/_/aerospike):
 
 ```bash
-docker run -d --name aerospike -p 3000-3002:3000-3002 aerospike/aerospike-server
+docker run -d --name aerospike -p 3000:3000 --ulimit nofile=15000:15000 \
+  -e STORAGE_GB=1 aerospike/aerospike-server:8.2.0.2
 ```
 
 2. Point the store at your cluster (Default):
@@ -82,7 +85,7 @@ results = store.search(("users",), filter={"favorite_food": "pizza"}, limit=10)
 store.delete(("users", "user_123"), key="profile")
 ```
 
-### Vector Similarity Search (Pre-Release)
+### Vector Similarity Search
 
 Store item embeddings and search by semantic similarity:
 
@@ -104,13 +107,13 @@ store.put(
         "title": "Aerospike Vector Search",
         "text": "Learn to search by similarity...",
         "__embedding__": embedding,  # Special key for embeddings
-    }
+    },
 )
 
 # Search by semantic similarity
 query_embedding = [0.15, 0.25, 0.35, 0.45]  # Query embedding
 results = store.search(
-    namespace_prefix=("documents",),
+    ("documents",),
     query=query_embedding,  # Pass embedding as query
     limit=5,  # Top-5 results
 )
@@ -120,21 +123,25 @@ for item in results:
     print(f"Key: {item.key}, Similarity: {item.score:.4f}")
 ```
 
+On an existing item, omit `__embedding__` to keep its embedding, or pass
+`"__embedding__": None` in the value to remove its embedding without deleting
+the item.
+
 **Distance Metrics:**
 
 By default, embeddings are ranked by cosine similarity. You can also use:
 
 ```python
-# Euclidean distance (lower is more similar)
+# Squared Euclidean distance (lower is more similar)
 results = store.search(
-    namespace_prefix=("documents",),
+    ("documents",),
     query={"embedding": query_embedding, "metric": "euclidean"},
     limit=5,
 )
 
 # Dot product (for pre-normalized vectors)
 results = store.search(
-    namespace_prefix=("documents",),
+    ("documents",),
     query={"embedding": query_embedding, "metric": "dotproduct"},
     limit=5,
 )
@@ -142,16 +149,10 @@ results = store.search(
 
 **Requirements:**
 
-- Aerospike Server with vector support (natively available in the released `aerospike/aerospike-server` image once vector support reaches general availability)
-- The `aerospike-sdk` Python client with vector support (published to PyPI when generally available); see [VECTOR_SEARCH.md](VECTOR_SEARCH.md#prerequisites) for details
+- Aerospike Server 8.2.1+ with vector and Top-K support on every node. See `VECTOR_SEARCH.md` in the [store source directory](https://github.com/aerospike/langgraph-aerospike/tree/main/packages/langgraph-store-aerospike) for a Docker example and capability checks.
 
-**Limitations (Phase 1):**
+**Limitations:**
 
-- Brute-force Top-K ranking: every query still scans and ranks the queried set — there is no ANN/HNSW index — but ranking runs server-side via `order_by(...).top_k(...)` pushdown rather than being computed after fetching every candidate record (acceptable for < 1M items)
-- No ANN/HNSW indexes yet
+- Exact Top-K ranks matching records on the server, with no ANN/HNSW index or unranked fallback. Pagination is limited to the first 1,000 ranked results.
 - FLOAT32 embeddings only
 - Single embedding per record (stored in `embedding` bin)
-
-**When Phase 2 Arrives:**
-
-HNSW indexes may be added for larger datasets (> 1M items). Existing code will continue to work without changes.

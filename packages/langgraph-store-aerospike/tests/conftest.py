@@ -12,18 +12,34 @@ _STORE_SET = "store_test"
 
 
 @pytest.fixture(scope="session")
-def session():
-    """Single Aerospike SDK session shared across the whole test session."""
+def cluster():
+    """Connect once for both store tests and server capability checks."""
     host = os.getenv("AEROSPIKE_HOST", "127.0.0.1")
     port = int(os.getenv("AEROSPIKE_PORT", "3000"))
     try:
-        cluster = ClusterDefinition(host, port).connect()
+        connected = ClusterDefinition(host, port).connect()
     except AerospikeError as e:
-        pytest.skip(f"Could not connect to Aerospike at {host}:{port}: {e}")
-    sess = cluster.create_session(Behavior.DEFAULT)
-    yield sess
-    with contextlib.suppress(Exception):
-        cluster.close()
+        message = f"Could not connect to Aerospike at {host}:{port}: {e}"
+        if os.getenv("AEROSPIKE_REQUIRE_VECTORS") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
+    with connected:
+        yield connected
+
+
+@pytest.fixture(scope="session")
+def session(cluster):
+    return cluster.create_session(Behavior.DEFAULT)
+
+
+@pytest.fixture(scope="session")
+def vector_supported(cluster):
+    if cluster.supports_vector() and cluster.supports_query_top_k():
+        return
+    message = "Vector search requires VECTOR and Top-K support on every Aerospike node (8.2.1+)"
+    if os.getenv("AEROSPIKE_REQUIRE_VECTORS") == "1":
+        pytest.fail(message)
+    pytest.skip(message)
 
 
 @pytest.fixture(scope="session")
@@ -50,40 +66,13 @@ def truncate_sets(session, namespace):
     return _do
 
 
-@pytest.fixture(scope="session")
-def vector_session():
-    """Sync `aerospike_sdk` session retained for backward compatibility.
-
-    The main ``session`` fixture is now an SDK session and can read/write
-    VECTOR bins directly, so this is no longer required. It is kept so any
-    existing tests that request it still get a working SDK session.
-    """
-    host = os.getenv("AEROSPIKE_HOST", "127.0.0.1")
-    port = int(os.getenv("AEROSPIKE_PORT", "3000"))
-    try:
-        cluster = ClusterDefinition(host, port).connect()
-    except Exception:
-        yield None
-        return
-    try:
-        yield cluster.create_session(Behavior.DEFAULT)
-    finally:
-        with contextlib.suppress(Exception):
-            cluster.close()
-
-
 @pytest.fixture()
-def store(session, namespace, truncate_sets, vector_session):
+def store(session, namespace, truncate_sets):
     """Yield a freshly-truncated `AerospikeStore` for each test."""
     from langgraph.store.aerospike.store import AerospikeStore
 
     truncate_sets((_STORE_SET,))
     try:
-        yield AerospikeStore(
-            session=session,
-            namespace=namespace,
-            set=_STORE_SET,
-            vector_session=vector_session,
-        )
+        yield AerospikeStore(session=session, namespace=namespace, set=_STORE_SET)
     finally:
         truncate_sets((_STORE_SET,))

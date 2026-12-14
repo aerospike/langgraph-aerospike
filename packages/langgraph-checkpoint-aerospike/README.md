@@ -4,6 +4,8 @@ Store LangGraph checkpoints in Aerospike using the provided `AerospikeSaver`.
 
 ## Installation
 
+Requires Python 3.11+ and Aerospike Server 8.2.0+. The package installs `aerospike-sdk==1.1.0` from PyPI.
+
 ```bash
 pip install -U langgraph-checkpoint-aerospike
 ```
@@ -13,7 +15,8 @@ pip install -U langgraph-checkpoint-aerospike
 1. Bring up Aerospike locally using the prebuilt [Aerospike Docker Image](https://hub.docker.com/_/aerospike):
 
 ```bash
-docker run -d --name aerospike -p 3000-3002:3000-3002 aerospike/aerospike-server
+docker run -d --name aerospike -p 3000:3000 --ulimit nofile=15000:15000 \
+  -e STORAGE_GB=1 aerospike/aerospike-server:8.2.0.2
 ```
 
 2. Point the saver at your cluster (Default):
@@ -73,3 +76,20 @@ docker run -d --name aerospike -p 3000-3002:3000-3002 aerospike/aerospike-server
 You can also inspect persisted checkpoints directly through the saver, e.g.
 `checkpointer.get_tuple(config)` for the latest checkpoint or
 `checkpointer.list(config)` to walk a thread's history.
+
+## Checkpoint Retention
+
+Pass `ttl={"default_ttl": 60, "refresh_on_read": True}` to give checkpoints,
+pending writes, and latest pointers a 60-minute TTL with read refresh. The
+saver uses whole minutes for `default_ttl`. Without a positive whole-minute
+TTL, the saver does not set an expiration override: with the default session
+behavior, writes use the Aerospike namespace's default TTL (which may expire
+records). The Docker image used above defaults to `default-ttl=0`, so those
+records do not expire. Without a saver TTL override, `refresh_on_read` has no
+effect.
+
+With read refresh enabled, `get_tuple` refreshes the checkpoint it loads, any
+associated pending-writes record it reads, and the latest pointer (if present).
+`list` refreshes the latest pointer once for the requested thread and checkpoint
+namespace, but does not refresh the TTLs of the batch-read checkpoint history
+or pending writes. Iterating history does not extend its retention.

@@ -4,29 +4,17 @@ This guide explains how to use vector embeddings with `langgraph-store-aerospike
 
 ## Prerequisites
 
-> **Preview capability.** Vector storage and server-side ranking use the
-> native `VECTOR` bin type, distance expressions, and Top-K query pushdown.
-> These ship in the released `aerospike/aerospike-server` image and the
-> `aerospike-sdk` PyPI package once vector support reaches general
-> availability. The examples below use that public API surface.
->
-> For local development while vector support is still in preview, use the
-> project's development stack (see the maintainer handoff); shipped
-> documentation does not include preview build names.
-
-1. **Aerospike Server** — start the released image locally:
+1. **Aerospike Server 8.2.1+ on every node**, with `VECTOR` bins and Top-K queries
+   enabled. For local development, start the released Enterprise Edition image:
    ```bash
-   docker run -d --name aerospike -p 3000-3002:3000-3002 aerospike/aerospike-server
+   docker run -d --name aerospike -p 3000:3000 --ulimit nofile=15000:15000 \
+     -e STORAGE_GB=1 aerospike/aerospike-server-enterprise:8.2.1.0
    ```
 
-2. **Aerospike Python SDK** — install from PyPI:
-   ```bash
-   pip install -U aerospike-sdk
-   ```
-   Verify vector symbols are available:
-   ```python
-   from aerospike_sdk import Vector
-   ```
+2. **Python 3.11+** and `langgraph-store-aerospike` from this workspace (run
+   `uv sync --locked` from the repository root), or a published version that
+   includes the SDK migration described here. The store installs the released
+   `aerospike-sdk==1.1.0` as a dependency.
 
 ## Basic Usage
 
@@ -40,6 +28,8 @@ from aerospike_sdk.sync import ClusterDefinition
 from langgraph.store.aerospike import AerospikeStore
 
 cluster = ClusterDefinition("127.0.0.1", 3000).connect()
+if not (cluster.supports_vector() and cluster.supports_query_top_k()):
+    raise RuntimeError("Vector search requires VECTOR and Top-K support on every node")
 session = cluster.create_session(Behavior.DEFAULT)
 store = AerospikeStore(session=session, namespace="test", set="store")
 
@@ -54,7 +44,7 @@ store.put(
         "title": "Vectors in Aerospike",
         "author": "Jane Doe",
         "__embedding__": embedding,
-    }
+    },
 )
 
 # The __embedding__ key is removed from stored value (not duplicated)
@@ -62,15 +52,27 @@ item = store.get(namespace=("docs", "ai"), key="paper_001")
 print(item.value)  # {"title": "...", "author": "..."}
 ```
 
+`vector_session` is still accepted for compatibility but is unused. The `session`
+argument handles both scalar and vector operations.
+
+On upsert, passing a vector replaces the existing embedding. Omitting
+`__embedding__` keeps any existing embedding. Pass `"__embedding__": None`
+to remove the embedding in the same write that updates the item's value.
+The item remains available to scalar reads and searches, but no longer appears
+in vector search.
+
 ### Search by Similarity
 
-Pass the query embedding as the `query` parameter:
+Compute embeddings outside the store: it does not embed item text or accept
+raw text as a vector query. Although LangGraph types `query` as `str | None`,
+this adapter accepts a list of floats or an `{"embedding": [...], "metric": "..."}`
+dict at runtime. Omit `query` for a scalar search.
 
 ```python
 # Simple cosine similarity search (default)
 query_embedding = [0.1, 0.2, 0.3, 0.4]
 results = store.search(
-    namespace_prefix=("docs", "ai"),
+    ("docs", "ai"),
     query=query_embedding,
     limit=5,
 )
@@ -87,20 +89,20 @@ Three metrics are supported:
 | Metric | Use Case | Range | Sort Order |
 |---|---|---|---|
 | **cosine** (default) | General embeddings, semantic search | [-1, 1] | Descending (higher = more similar) |
-| **euclidean** | Geometric distance, magnitude matters | [0, ∞) | Ascending (lower = more similar) |
+| **euclidean** | Squared geometric distance, magnitude matters | [0, ∞) | Ascending (lower = more similar) |
 | **dotproduct** | Pre-normalized vectors, efficiency | Varies | Descending |
 
 ```python
-# Euclidean distance
+# Squared Euclidean distance
 results = store.search(
-    namespace_prefix=("docs",),
+    ("docs",),
     query={"embedding": query_embedding, "metric": "euclidean"},
     limit=5,
 )
 
 # Dot product
 results = store.search(
-    namespace_prefix=("docs",),
+    ("docs",),
     query={"embedding": query_embedding, "metric": "dotproduct"},
     limit=5,
 )
@@ -115,7 +117,7 @@ Vector search works with namespace prefixes and scalar filters:
 ```python
 # Find similar documents that are marked as "published"
 results = store.search(
-    namespace_prefix=("docs", "published"),
+    ("docs", "published"),
     query=query_embedding,
     filter={"status": "approved"},  # Also filter by scalar field
     limit=10,
@@ -124,12 +126,14 @@ results = store.search(
 
 ### Pagination
 
-Offset and limit are applied after ranking (not before):
+Offset and limit are applied after ranking. Aerospike returns up to
+`offset + limit` ranked candidates, capped at 1,000, so only the first
+1,000 results are pageable:
 
 ```python
-# Get results 10-20 by similarity
+# Skip the first 10 matches and return the next 10.
 results = store.search(
-    namespace_prefix=("docs",),
+    ("docs",),
     query=query_embedding,
     limit=10,
     offset=10,
@@ -143,7 +147,7 @@ Async search is inherited from `BaseStore`:
 ```python
 # Async search
 results = await store.asearch(
-    namespace_prefix=("docs",),
+    ("docs",),
     query=query_embedding,
     limit=5,
 )
@@ -153,13 +157,10 @@ results = await store.asearch(
 
 ### Brute-Force Top-K
 
-Vector search ranks by scanning every record the query matches (there is no ANN/HNSW index) — but ranking itself runs server-side via the SDK's `order_by(...).top_k(...)` Top-K pushdown (`ORDER BY <distance> LIMIT k`), not by fetching every candidate record and sorting client-side. Budget query cost like a full scan over the queried set, not an index lookup. This is acceptable for:
-
-- **Dataset size:** < 1 million items
-- **Query latency:** < 1 second typical
-- **Accuracy:** Exact Top-K (no approximation)
-
-For larger datasets, ANN indexes (HNSW) may be added in Phase 2.
+Every node evaluates and ranks its matches using `order_by(...).top_k(...)`,
+and the SDK merges the ranked results from the nodes. This is exact Top-K,
+not ANN/HNSW, and there is no unranked fallback for older nodes. Query cost
+depends on the number of matches and embedding dimensions even when `limit` is small.
 
 ### Optimization Tips
 
@@ -172,14 +173,15 @@ For larger datasets, ANN indexes (HNSW) may be added in Phase 2.
 
 ### Dimension Mismatch
 
-Query and stored embeddings must have the same dimension:
+Query and stored embeddings must have the same dimension and element type.
+The store uses `FLOAT32` vectors:
 
 ```python
 store.put(namespace=("docs",), key="doc1", value={"__embedding__": [1.0, 2.0]})
 
 # Query with different dimension — record will be skipped
 results = store.search(
-    namespace_prefix=("docs",),
+    ("docs",),
     query=[1.0, 2.0, 3.0],  # 3D vs 2D stored
     limit=5,
 )
@@ -188,14 +190,15 @@ results = store.search(
 
 ### Missing Embedding
 
-Records without an `embedding` bin are skipped:
+Records without a compatible native `VECTOR` in the `embedding` bin rank
+last and are omitted from the returned page:
 
 ```python
 store.put(namespace=("docs",), key="no_embed", value={"text": "no embedding"})
 store.put(namespace=("docs",), key="with_embed", value={"text": "has one", "__embedding__": [1.0]})
 
 results = store.search(
-    namespace_prefix=("docs",),
+    ("docs",),
     query=[1.0],
     limit=10,
 )
@@ -206,51 +209,18 @@ results = store.search(
 
 ```python
 # Raises ValueError
-store.search(namespace_prefix=("docs",), query={"embedding": [1.0], "metric": "invalid"})
+store.search(("docs",), query={"embedding": [1.0], "metric": "invalid"})
 ```
 
-## Limitations & Roadmap
-
-### Phase 1 (Current)
-
-✓ Vector storage and retrieval  
-✓ Cosine, euclidean, dot product similarity  
-✓ Brute-force Top-K ranking  
-✓ Namespace + filter + vector search  
-✓ Async support  
-
-### Phase 2 (Future)
-
-- [ ] HNSW/ANN indexes for large datasets
-- [ ] Additional vector element types (INT32, FLOAT64)
-- [ ] Vectors in nested structures (inside value map)
-- [ ] Client library migration (optional)
+Empty query embeddings are rejected. Omit `query` for a scalar search.
 
 ## Troubleshooting
 
-### "Vector SDK not available" error
+### Server does not support vector ranking
 
-This means the installed `aerospike-sdk` build does not expose vector support.
-Install or upgrade to a release that includes it:
-
-```bash
-pip install -U aerospike-sdk
-```
-
-Verify:
-```python
-from aerospike_sdk import Vector
-print("Vector SDK ready")
-```
-
-### Server version mismatch
-
-Ensure Aerospike Server 8.1.3+ is running:
-
-```bash
-# Check server version
-docker inspect <aerospike-container> | grep -i image
-```
+Check `cluster.supports_vector()` and `cluster.supports_query_top_k()` on
+the connected cluster. Both must return `True`; every node must run
+Aerospike Server 8.2.1 or later.
 
 ### No results from vector search
 
@@ -275,14 +245,14 @@ for doc in documents:
             "source": doc["source"],
             "text": doc["text"],
             "__embedding__": embedding,
-        }
+        },
     )
 
 # At query time, find similar documents
 query_text = "How does Aerospike handle vectors?"
 query_embedding = embed_model.embed(query_text)
 results = store.search(
-    namespace_prefix=("rag", "documents"),
+    ("rag", "documents"),
     query=query_embedding,
     limit=5,
 )
@@ -300,7 +270,7 @@ query_embedding = embed_model.embed(user_query)
 
 # Check cache for similar queries
 cached = store.search(
-    namespace_prefix=("cache", "queries"),
+    ("cache", "queries"),
     query=query_embedding,
     limit=1,
 )
@@ -311,7 +281,7 @@ if cached and cached[0].score > 0.95:  # High similarity threshold
 else:
     # Generate new response
     response = generate_response(user_query)
-    
+
     # Cache it
     store.put(
         namespace=("cache", "queries"),
@@ -327,5 +297,5 @@ else:
 ## References
 
 - [Aerospike Vector Documentation](https://docs.aerospike.com/server/guide/data-types/vectors)
-- [langgraph Store API](https://langchain-ai.github.io/langgraph/concepts/store/)
-- [Aerospike Python SDK](https://github.com/aerospike/aerospike-client-python-sdk)
+- [LangGraph Store API](https://reference.langchain.com/python/langgraph/store/)
+- [Aerospike Python SDK: Vectors and Top-K](https://github.com/aerospike/aerospike-client-python-sdk/blob/v1.1.0/docs/guide/vectors.md)
