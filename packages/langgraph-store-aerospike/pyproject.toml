@@ -24,7 +24,7 @@ classifiers = [
 ]
 dependencies = [
   "langgraph>=1.0",
-  "aerospike-sdk==1.1.0",
+  "aerospike-sdk~=1.1.0",
 ]
 
 [project.optional-dependencies]

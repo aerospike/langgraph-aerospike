@@ -4,7 +4,7 @@ Store LangGraph state and data in Aerospike using the provided `AerospikeStore`.
 
 ## Installation
 
-Requires Python 3.11+ and Aerospike Server 8.2.0+. The package installs `aerospike-sdk==1.1.0` from PyPI. Vector search has additional server requirements (see below).
+Requires Python 3.11+ and Aerospike Server 8.2.0+. The package installs `aerospike-sdk` 1.1.x from PyPI (tested with 1.1.0). Vector search has additional server requirements (see below).
 
 ```bash
 pip install -U langgraph-store-aerospike

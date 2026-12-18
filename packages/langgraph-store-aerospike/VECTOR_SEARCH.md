@@ -13,8 +13,8 @@ This guide explains how to use vector embeddings with `langgraph-store-aerospike
 
 2. **Python 3.11+** and `langgraph-store-aerospike` from this workspace (run
    `uv sync --locked` from the repository root), or a published version that
-   includes the SDK migration described here. The store installs the released
-   `aerospike-sdk==1.1.0` as a dependency.
+   includes the SDK migration described here. The store depends on
+   `aerospike-sdk` 1.1.x and is tested with 1.1.0.
 
 ## Basic Usage
 

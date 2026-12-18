@@ -115,6 +115,17 @@ def test_list_filters_by_metadata(history_saver):
     assert _ids(s.list(cfg, filter={"kind": "b"})) == ["m2"]
 
 
+@pytest.mark.parametrize("payload_bin", ["checkpoint", "metadata"])
+def test_list_reports_deserialization_error(history_saver, session, payload_bin):
+    cfg = {"configurable": {"thread_id": "corrupt", "checkpoint_ns": "ns"}}
+    _put(history_saver, "corrupt", "ns", "broken", "2026-01-01T00:00:00+00:00")
+    key = history_saver._key_cp("corrupt", "ns", "broken")
+    session.update(key).put({payload_bin: b"\xc1"}).execute().first_or_raise()
+
+    with pytest.raises(RuntimeError, match=rf"Failed to deserialize {payload_bin} for .*broken"):
+        list(history_saver.list(cfg))
+
+
 def test_list_handles_large_history_without_single_record(history_saver):
     """Many checkpoints in one thread/ns must all be listable.
 

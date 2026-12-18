@@ -49,7 +49,7 @@ checkpoint history does not expire by default.
 
 - Python >= 3.11
 - Aerospike Server >= 8.2.0; [vector search](./packages/langgraph-store-aerospike/VECTOR_SEARCH.md) requires 8.2.1+ with vector and Top-K support on every node
-- `aerospike-sdk==1.1.0` (installed from PyPI with either package)
+- `aerospike-sdk` 1.1.x (installed from PyPI with either package; tested with 1.1.0)
 - `langgraph` >= 1.0
 
 ## Quickstart

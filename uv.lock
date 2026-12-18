@@ -997,7 +997,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aerospike-sdk", specifier = "==1.1.0" },
+    { name = "aerospike-sdk", specifier = "~=1.1.0" },
     { name = "langchain-core", specifier = ">=1.0" },
     { name = "langgraph", specifier = ">=1.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
@@ -1061,7 +1061,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aerospike-sdk", specifier = "==1.1.0" },
+    { name = "aerospike-sdk", specifier = "~=1.1.0" },
     { name = "langgraph", specifier = ">=1.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
 ]

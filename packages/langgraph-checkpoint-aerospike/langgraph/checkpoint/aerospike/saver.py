@@ -187,36 +187,27 @@ class AerospikeSaver(BaseCheckpointSaver):
         # The SDK sync fast-path ``session.get`` does not expose read policy
         # overrides, so sliding TTL is implemented as a follow-up ``touch``.
         if self._should_refresh():
-            seconds = self._ttl_seconds()
-            if seconds is not None:
-                try:
-                    self.session.touch(key).expire_record_after_seconds(seconds).execute()
-                except RecordNotFoundError:
-                    pass
-                except AerospikeError as e:
-                    raise RuntimeError(
-                        _aerospike_message(e, f"Aerospike touch failed for {key.value}")
-                    ) from e
+            self._touch(key)
 
         return record
 
-    def _touch_latest(self, thread_id: str, checkpoint_ns: str) -> None:
-        """Refresh ``__latest__`` TTL on read-by-id.
-
-        Read-by-id refreshes the checkpoint and writes records via ``_get``,
-        but it never reads the ``__latest__`` pointer.
-        """
+    def _touch(self, key: Key, *other_keys: Key) -> None:
+        """Refresh TTL, ignoring records that expired or were deleted since the read."""
         seconds = self._ttl_seconds()
         if seconds is None:
             return
-        key = self._key_latest(thread_id, checkpoint_ns)
         try:
-            self.session.touch(key).expire_record_after_seconds(seconds).execute()
+            results = (
+                self.session.touch(key, *other_keys).expire_record_after_seconds(seconds).execute()
+            )
+            for result in results:
+                with contextlib.suppress(RecordNotFoundError):
+                    result.or_raise()
         except RecordNotFoundError:
             pass
         except AerospikeError as e:
             raise RuntimeError(
-                _aerospike_message(e, "Aerospike touch failed for latest record")
+                _aerospike_message(e, f"Aerospike touch failed for {key.value}")
             ) from e
 
     def _list_checkpoint_ids(
@@ -383,7 +374,7 @@ class AerospikeSaver(BaseCheckpointSaver):
         # If we resolved through __latest__, _get already refreshed it.
         # Read-by-id does not touch __latest__, so refresh it explicitly.
         if not resolved_via_latest and self._should_refresh():
-            self._touch_latest(thread_id, checkpoint_ns)
+            self._touch(self._key_latest(thread_id, checkpoint_ns))
 
         return self._build_tuple(got.bins, thread_id, checkpoint_ns, checkpoint_id)
 
@@ -507,6 +498,12 @@ class AerospikeSaver(BaseCheckpointSaver):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        """Yield matching checkpoints from newest to oldest.
+
+        Deserialization failures for checkpoints and metadata raise
+        ``RuntimeError`` during iteration rather than skipping the entry.
+        Pending-write deserialization errors can also stop iteration.
+        """
 
         thread_id, checkpoint_ns, _ = self._ids_from_config(config or {})
 
@@ -535,23 +532,25 @@ class AerospikeSaver(BaseCheckpointSaver):
         cp_records = self._batch_read_records(cp_keys)
         writes_records = self._batch_read_records(writes_keys)
 
-        # If read refresh is enabled, ``get_tuple`` would normally refresh the
-        # per-thread ``__latest__`` pointer; for a list we refresh it once.
-        if self._should_refresh():
-            self._touch_latest(thread_id, checkpoint_ns)
-
+        refresh = self._should_refresh()
+        refresh_latest = refresh
         yielded = 0
-        for _, cid in items:
+        for (_, cid), cp_key, writes_key in zip(items, cp_keys, writes_keys, strict=True):
             if limit is not None and yielded >= limit:
                 break
 
-            cp_key = self._key_cp(thread_id, checkpoint_ns, cid)
             cp_rec = cp_records.get(cp_key.value)
             if cp_rec is None:
                 continue
 
-            writes_key = self._key_writes(thread_id, checkpoint_ns, cid)
             wrec = writes_records.get(writes_key.value)
+            # Refresh only entries visited during iteration, not the entire prefetched history.
+            if refresh:
+                other_keys = [writes_key] if wrec is not None else []
+                if refresh_latest:
+                    other_keys.append(self._key_latest(thread_id, checkpoint_ns))
+                    refresh_latest = False
+                self._touch(cp_key, *other_keys)
 
             tpl = self._build_tuple(cp_rec.bins, thread_id, checkpoint_ns, cid, wrec=wrec)
             if tpl is None:

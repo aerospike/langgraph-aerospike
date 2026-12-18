@@ -138,6 +138,36 @@ def test_latest_refreshes_on_get(short_ttl_saver, session):
     )
 
 
+def test_list_refreshes_ttl_only_for_visited_checkpoints(short_ttl_saver, session):
+    """A limited history read refreshes its checkpoint, pending writes, and latest pointer."""
+    saver = short_ttl_saver
+    thread_id, checkpoint_ns = "ttl-history", "ttl-ns"
+    cfg = {"configurable": {"thread_id": thread_id, "checkpoint_ns": checkpoint_ns}}
+    for day, checkpoint_id in enumerate(("older", "newer"), start=1):
+        checkpoint = {"id": checkpoint_id, "ts": f"2026-01-0{day}T00:00:00Z"}
+        saved = saver.put(cfg, checkpoint, {}, {})
+        saver.put_writes(saved, [("channel", day)], task_id="task")
+
+    visited = (
+        saver._key_cp(thread_id, checkpoint_ns, "newer"),
+        saver._key_writes(thread_id, checkpoint_ns, "newer"),
+        saver._key_latest(thread_id, checkpoint_ns),
+    )
+    unvisited = (
+        saver._key_cp(thread_id, checkpoint_ns, "older"),
+        saver._key_writes(thread_id, checkpoint_ns, "older"),
+    )
+    for key in (*visited, *unvisited):
+        session.touch(key).expire_record_after_seconds(20).execute().first_or_raise()
+
+    (entry,) = saver.list(cfg, limit=1)
+
+    assert entry.checkpoint["id"] == "newer"
+    assert entry.pending_writes == [("task", "channel", 2)]
+    assert all(session.get(key).ttl > 20 for key in visited)
+    assert all(session.get(key).ttl <= 20 for key in unvisited)
+
+
 def _mock_saver(ttl):
     """Build an AerospikeSaver backed by a MagicMock session (no live cluster)."""
     from unittest.mock import MagicMock

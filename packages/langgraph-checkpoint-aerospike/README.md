@@ -4,7 +4,7 @@ Store LangGraph checkpoints in Aerospike using the provided `AerospikeSaver`.
 
 ## Installation
 
-Requires Python 3.11+ and Aerospike Server 8.2.0+. The package installs `aerospike-sdk==1.1.0` from PyPI.
+Requires Python 3.11+ and Aerospike Server 8.2.0+. The package installs `aerospike-sdk` 1.1.x from PyPI (tested with 1.1.0).
 
 ```bash
 pip install -U langgraph-checkpoint-aerospike
@@ -75,7 +75,10 @@ docker run -d --name aerospike -p 3000:3000 --ulimit nofile=15000:15000 \
 
 You can also inspect persisted checkpoints directly through the saver, e.g.
 `checkpointer.get_tuple(config)` for the latest checkpoint or
-`checkpointer.list(config)` to walk a thread's history.
+`checkpointer.list(config)` to walk a thread's history. If checkpoint or metadata
+deserialization fails, `list` and `alist` raise `RuntimeError` with the record key
+rather than silently omitting that entry. Pending-write deserialization errors
+can also stop iteration.
 
 ## Checkpoint Retention
 
@@ -90,6 +93,7 @@ effect.
 
 With read refresh enabled, `get_tuple` refreshes the checkpoint it loads, any
 associated pending-writes record it reads, and the latest pointer (if present).
-`list` refreshes the latest pointer once for the requested thread and checkpoint
-namespace, but does not refresh the TTLs of the batch-read checkpoint history
-or pending writes. Iterating history does not extend its retention.
+`list` and `alist` also refresh the checkpoints and pending writes they visit,
+including entries examined but excluded by a metadata filter. They refresh the
+latest pointer once when they visit the first checkpoint. Prefetched records
+beyond the requested `limit` are not refreshed.
