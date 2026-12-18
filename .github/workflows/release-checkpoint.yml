@@ -1,30 +1,57 @@
 name: Release checkpoint
 
-# Publishes langgraph-checkpoint-aerospike to PyPI.
+# Builds, GPG-signs, and deploys the langgraph-checkpoint-aerospike sdist and wheel to JFrog
+# (connect pypi-dev-local) via aerospike/shared-workflows. Ported from aerospike/mem0-aerospike.
 #
-# Both workspace packages are versioned and released together, so a single
-# `v*` tag drives the release: this workflow and release-store.yml both fire
-# on the same tag and publish their respective package. The packages live in
-# one repo only to keep a user's import surface small; they are not meant to
-# be released independently.
+# Both workspace packages are versioned and released together, so a single vX.Y.Z tag drives the
+# release: this workflow and release-store.yml both fire on the same tag and each releases its own
+# package as its own JFrog build and release bundle. The two files stay separate so one package's
+# release, bundle and promotion never depend on the other's.
 #
-# This is a separate file from release-store.yml because PyPI trusted
-# publishing pins each project to a specific workflow filename. Configure the
-# langgraph-checkpoint-aerospike trusted publisher on PyPI with this repo,
-# workflow `release-checkpoint.yml`, and the `pypi` environment.
+# Runs in one of three modes, resolved by the `version` job:
+#   release  push of a version tag (vX.Y.Z, vX.Y.ZrcN, ...). The tag minus its leading v must equal
+#            the version in packages/langgraph-checkpoint-aerospike/pyproject.toml. Deploys, creates
+#            the release bundle, and promotes it to DEV and TEST.
+#   dev      workflow_dispatch on any branch. Deploys as <pyproject.toml version>.dev<run number>
+#            and creates no release bundle. The dry-run input builds and signs without uploading.
+#   check    pull request touching this workflow or the package's pyproject.toml. Same as dev,
+#            always dry run.
+#
+# Lint and tests are not repeated here: ci.yml runs them on every pull request and push to main.
 
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  pull_request:
+    paths:
+      - .github/workflows/release-checkpoint.yml
+      - packages/langgraph-checkpoint-aerospike/pyproject.toml
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build and sign without uploading anything to JFrog
+        required: false
+        type: boolean
+        default: false
 
 permissions:
+  id-token: write
   contents: read
+  packages: write
+  attestations: write
+
+env:
+  PACKAGE_DIR: packages/langgraph-checkpoint-aerospike
 
 jobs:
-  validate:
-    name: Validate release
+  version:
+    name: Resolve Version
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      is-release: ${{ steps.v.outputs.is-release }}
+      dry-run: ${{ steps.v.outputs.dry-run }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
@@ -33,152 +60,111 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Verify tag matches pyproject.toml version
-        shell: bash
+      - name: Resolve mode and version
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          DRY_RUN_INPUT: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
-
-          tag="${GITHUB_REF_NAME}"
-          expected="${tag#v}"
-
-          actual="$(python3 - <<'PY'
-          import tomllib
-
-          with open("packages/langgraph-checkpoint-aerospike/pyproject.toml", "rb") as f:
-              print(tomllib.load(f)["project"]["version"])
-          PY
-          )"
-
-          if [ "${tag}" = "${expected}" ]; then
-            echo "::error::Release tag must start with 'v' (for example, v${actual})."
-            exit 1
-          fi
-
-          if [ "${expected}" != "${actual}" ]; then
-            echo "::error::Tag ${tag} implies version ${expected}, but packages/langgraph-checkpoint-aerospike/pyproject.toml has ${actual}."
-            exit 1
-          fi
-
-  test:
-    name: Tests (Python ${{ matrix.python-version }})
-    needs: validate
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.13"]
-
-    services:
-      aerospike:
-        image: aerospike/aerospike-server:8.1
-        ports:
-          - 3000:3000
-        # The CE image ships with default-ttl=0, which disables nsup and makes
-        # the server reject any write that carries a TTL. Our tests always pass
-        # a TTL, so enable nsup by setting a non-zero default-ttl here.
-        env:
-          DEFAULT_TTL: 30d
-
-    env:
-      AEROSPIKE_HOST: localhost
-      AEROSPIKE_PORT: "3000"
-      AEROSPIKE_NAMESPACE: test
-
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
-        with:
-          egress-policy: audit
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install uv (and Python ${{ matrix.python-version }})
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          enable-cache: true
-          python-version: ${{ matrix.python-version }}
-
-      - name: Sync dependencies
-        run: uv sync
-
-      - name: Ruff (lint)
-        run: uv run ruff check .
-
-      - name: Ruff (format check)
-        run: uv run ruff format --check .
-
-      - name: Mypy
-        run: uv run mypy
-
-      - name: Deptry (langgraph-checkpoint-aerospike)
-        run: uv run deptry packages/langgraph-checkpoint-aerospike --config packages/langgraph-checkpoint-aerospike/pyproject.toml
-
-      - name: Wait for Aerospike to accept connections
-        run: |
-          for i in $(seq 1 30); do
-            if (echo > /dev/tcp/127.0.0.1/3000) >/dev/null 2>&1; then
-              echo "Aerospike is reachable on port 3000"
-              exit 0
+          project_version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "${PACKAGE_DIR}/pyproject.toml")"
+          # Gated on the event rather than the ref: a dispatch can also be started from a tag in
+          # the web UI, and that must stay a dev build.
+          if [ "$EVENT" = "push" ]; then
+            version="${REF_NAME#v}"
+            if [ "$version" != "$project_version" ]; then
+              echo "::error::tag ${REF_NAME} implies version ${version}, but ${PACKAGE_DIR}/pyproject.toml has ${project_version}"
+              exit 1
             fi
-            echo "Waiting for Aerospike... ($i/30)"
-            sleep 1
-          done
-          echo "Aerospike never became reachable"
-          exit 1
+            is_release=true
+            dry_run=false
+          else
+            if [[ "$project_version" == *dev* ]]; then
+              echo "::error::${PACKAGE_DIR}/pyproject.toml version ${project_version} already has a dev segment"
+              exit 1
+            fi
+            # Derived rather than accepted as an input, so a dispatch can never overwrite a release.
+            version="${project_version}.dev${RUN_NUMBER}"
+            is_release=false
+            if [ "$EVENT" = "pull_request" ]; then
+              dry_run=true
+            else
+              dry_run="$DRY_RUN_INPUT"
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "is-release=$is_release"
+            echo "dry-run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved version ${version} (release: ${is_release}, dry run: ${dry_run})"
 
-      - name: Run tests
-        run: uv run pytest -v
+  artifacts-cicd:
+    needs: version
+    uses: aerospike/shared-workflows/.github/workflows/reusable_artifacts-cicd.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    with:
+      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
+      jf-project: connect
+      jf-build-name: langgraph-checkpoint-aerospike
+      version: ${{ needs.version.outputs.version }}
+      build-type: ${{ needs.version.outputs.is-release == 'true' && 'release' || 'dev' }}
+      # The source repo is checked out into `local`; build inside this package only.
+      working-directory: local/packages/langgraph-checkpoint-aerospike
+      gh-artifact-directory: output
+      # The pypi deploy reads the version from the wheel metadata, so it is stamped into
+      # pyproject.toml before building. A release leaves the file unchanged.
+      build-script: >-
+        sed -i -E 's/^version = "[^"]*"$/version = "${{ needs.version.outputs.version }}"/' pyproject.toml &&
+        grep -qx 'version = "${{ needs.version.outputs.version }}"' pyproject.toml &&
+        python -m build && mkdir -p output && mv dist/*.whl dist/*.tar.gz output/
+      matrix-json: >-
+        {"include":[
+          {"runs-on":"ubuntu-22.04","distro":"python","arch":"x86_64",
+           "setup-python":true,"python-version":"3.12"}
+        ]}
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
+      dry-run: ${{ needs.version.outputs.dry-run == 'true' }}
+    secrets:
+      gpg-private-key: ${{ secrets.GPG_SECRET_KEY }}
+      gpg-public-key: ${{ secrets.GPG_PUBLIC_KEY }}
+      gpg-key-pass: ${{ secrets.GPG_PASS }}
 
-  build:
-    name: Build langgraph-checkpoint-aerospike
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
-        with:
-          egress-policy: audit
+  # A dev build creates no bundle: a promoted bundle locks its dev-local artifacts, and dev
+  # versions are never promoted.
+  create-release-bundle:
+    needs: [version, artifacts-cicd]
+    if: needs.version.outputs.is-release == 'true'
+    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    with:
+      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
+      jf-project: connect
+      jf-build-names: ${{ needs.artifacts-cicd.outputs.jf-build-name }}:${{ needs.artifacts-cicd.outputs.jf-build-id }}
+      jf-bundle-name: langgraph-checkpoint-aerospike
+      version: ${{ needs.version.outputs.version }}
+      jf-bundle-revision: auto
 
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  promote-dev:
+    needs: create-release-bundle
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    with:
+      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
+      jf-project: connect
+      jf-bundle-name: langgraph-checkpoint-aerospike
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: DEV
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          enable-cache: true
-
-      - name: Build sdist and wheel
-        run: uv build --package langgraph-checkpoint-aerospike
-
-      - name: Upload distributions
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist-langgraph-checkpoint-aerospike
-          path: dist/
-
-  publish:
-    name: Publish langgraph-checkpoint-aerospike to PyPI
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/langgraph-checkpoint-aerospike
-    permissions:
-      id-token: write
-
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
-        with:
-          egress-policy: audit
-
-      - name: Download distributions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist-langgraph-checkpoint-aerospike
-          path: dist/
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+  promote-test:
+    needs: [create-release-bundle, promote-dev]
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    with:
+      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
+      jf-project: connect
+      jf-bundle-name: langgraph-checkpoint-aerospike
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: TEST
