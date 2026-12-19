@@ -44,8 +44,8 @@ File map for `demo.py` (Steps 6–12):
 ```text
 demo.py
 ├── Constants:  AEROSPIKE_HOST, THREAD_ID, ORIGINAL_REQUEST, CORRECTED_REQUEST, ...
-├── Step 6:  _connect() -> Iterator[aerospike.Client]
-├── Step 7:  _build_checkpointer(client) -> AerospikeSaver
+├── Step 6:  _connect() -> Iterator[Session]
+├── Step 7:  _build_checkpointer(session) -> AerospikeSaver
 ├── Step 8:  _resolve(graph, config, text) -> SupportOutcome
 └── main() -> int
     ├── Step 9:   list checkpoint history (Phase 3)
@@ -54,7 +54,9 @@ demo.py
     └── Step 12:  write a handoff note from saved state (Phase 5)
 ```
 
-This cookbook assumes you have an Aerospike server running on port 3000. See the [repo README](../../README.md) for a one-line Docker command.
+This cookbook assumes you have an Aerospike server running on port 3000. The
+[Quickstart Docker command](../../README.md#1-start-aerospike) starts a server
+with `default-ttl=0` so checkpoint history does not expire.
 
 ## Prerequisites
 
@@ -62,9 +64,9 @@ Before you start, confirm you have:
 
 | Component | Requirement |
 |-----------|-------------|
-| Python | 3.10 or newer |
+| Python | 3.11 or newer |
 | [uv](https://docs.astral.sh/uv/) | Installed (repo uses `uv run` for cookbook scripts) |
-| Aerospike Database | Running and reachable on port 3000 (local or remote) |
+| Aerospike Database | Server 8.2.0+ (including Community Edition), reachable on port 3000 |
 | This repo | Cloned; dependencies installed with `uv sync` from the repo root |
 
 No LLM API keys are required. The agent uses deterministic helpers instead of a
@@ -252,18 +254,22 @@ The checkpointer is passed in so `demo.py` can supply an Aerospike-backed one.
 
 ## Step 6 — Connect to Aerospike
 
-**What this step does:** Open a client, wrapped in a context manager so it is
+**What this step does:** Open a session, wrapped in a context manager so it is
 always closed, and turn a connection failure into a clear message. Connection
 settings are typed constants at the top of `demo.py`.
 
 ```python
+from aerospike_sdk import Behavior
+from aerospike_sdk.sync import ClusterDefinition, Session
+
+
 @contextmanager
-def _connect() -> Iterator[aerospike.Client]:
-    client = aerospike.client({"hosts": [(AEROSPIKE_HOST, AEROSPIKE_PORT)]}).connect()
+def _connect() -> Iterator[Session]:
+    cluster = ClusterDefinition(AEROSPIKE_HOST, AEROSPIKE_PORT).connect()
     try:
-        yield client
+        yield cluster.create_session(Behavior.DEFAULT)
     finally:
-        client.close()
+        cluster.close()
 ```
 
 **In the code:** `demo.py`, `# === Step 6 ===`. Edit the constants to match your
@@ -273,12 +279,13 @@ environment.
 
 ## Step 7 — Build the checkpointer
 
-**What this step does:** Create an `AerospikeSaver`. The checkpointer uses no
-TTL — the checkpoint history must persist so you can travel back through it.
+**What this step does:** Create an `AerospikeSaver` without a TTL override. Use a
+namespace with `default-ttl=0` to keep checkpoint history available for time
+travel. Otherwise, the history expires according to the namespace's default TTL.
 
 ```python
-def _build_checkpointer(client: aerospike.Client) -> AerospikeSaver:
-    return AerospikeSaver(client=client, namespace=AEROSPIKE_NAMESPACE)
+def _build_checkpointer(session: Session) -> AerospikeSaver:
+    return AerospikeSaver(session=session, namespace=AEROSPIKE_NAMESPACE)
 ```
 
 **In the code:** `demo.py`, `# === Step 7 ===`. A stable `THREAD_ID` and

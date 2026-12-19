@@ -67,5 +67,5 @@ jobs:
 
             CI on this PR will verify the upgraded dependencies still
             pass lint, type-check, and the Aerospike-backed test
-            matrix (Python 3.10 and 3.13). Merge if green; otherwise
+            matrix (Python 3.11 and 3.13). Merge if green; otherwise
             investigate the failing dependency before merging.

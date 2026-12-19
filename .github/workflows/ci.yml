@@ -27,10 +27,10 @@ jobs:
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           enable-cache: true
-          python-version: "3.10"
+          python-version: "3.11"
 
       - name: Sync dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Ruff (lint)
         run: uv run ruff check .
@@ -47,29 +47,52 @@ jobs:
       - name: Deptry (langgraph-store-aerospike)
         run: uv run deptry packages/langgraph-store-aerospike --config packages/langgraph-store-aerospike/pyproject.toml
 
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Build wheels and source distributions
+        run: uv build --all-packages --no-sources
+
   test:
     name: Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        python-version: ["3.11", "3.13"]
 
     services:
       aerospike:
-        image: aerospike/aerospike-server:8.1
+        image: aerospike/aerospike-server-enterprise:8.2.1.0
+        options: --ulimit nofile=15000:15000
         ports:
           - 3000:3000
-        # The CE image ships with default-ttl=0, which disables nsup and makes
-        # the server reject any write that carries a TTL. Our tests always pass
-        # a TTL, so enable nsup by setting a non-zero default-ttl here.
         env:
+          # Exercise namespace-default vs. explicit expirations; the image sets nsup-period separately.
           DEFAULT_TTL: 30d
+          STORAGE_GB: "1"
 
     env:
       AEROSPIKE_HOST: localhost
       AEROSPIKE_PORT: "3000"
       AEROSPIKE_NAMESPACE: test
+      AEROSPIKE_REQUIRE_VECTORS: "1"
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -87,7 +110,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Sync dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Wait for Aerospike to accept connections
         run: |
@@ -103,4 +126,4 @@ jobs:
           exit 1
 
       - name: Run tests
-        run: uv run pytest -v
+        run: uv run --locked pytest -v

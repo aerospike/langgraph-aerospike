@@ -8,25 +8,20 @@ name: Release checkpoint
 # package as its own JFrog build and release bundle. The two files stay separate so one package's
 # release, bundle and promotion never depend on the other's.
 #
-# Runs in one of three modes, resolved by the `version` job:
+# Runs in one of two modes, resolved by the `version` job:
 #   release  push of a version tag (vX.Y.Z, vX.Y.ZrcN, ...). The tag minus its leading v must equal
 #            the version in packages/langgraph-checkpoint-aerospike/pyproject.toml. Deploys, creates
 #            the release bundle, and promotes it to DEV and TEST.
 #   dev      workflow_dispatch on any branch. Deploys as <pyproject.toml version>.dev<run number>
 #            and creates no release bundle. The dry-run input builds and signs without uploading.
-#   check    pull request touching this workflow or the package's pyproject.toml. Same as dev,
-#            always dry run.
 #
-# Lint and tests are not repeated here: ci.yml runs them on every pull request and push to main.
+# ci.yml builds packages on pull requests without JFrog credentials, which the shared release
+# workflow requires even in dry-run mode. It also runs lint and tests.
 
 on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+*"
-  pull_request:
-    paths:
-      - .github/workflows/release-checkpoint.yml
-      - packages/langgraph-checkpoint-aerospike/pyproject.toml
   workflow_dispatch:
     inputs:
       dry-run:
@@ -91,11 +86,7 @@ jobs:
             # Derived rather than accepted as an input, so a dispatch can never overwrite a release.
             version="${project_version}.dev${RUN_NUMBER}"
             is_release=false
-            if [ "$EVENT" = "pull_request" ]; then
-              dry_run=true
-            else
-              dry_run="$DRY_RUN_INPUT"
-            fi
+            dry_run="$DRY_RUN_INPUT"
           fi
           {
             echo "version=$version"
