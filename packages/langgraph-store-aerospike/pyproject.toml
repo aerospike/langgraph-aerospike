@@ -7,7 +7,7 @@ name = "langgraph-store-aerospike"
 version = "0.3.0"
 description = "Aerospike-based store base for LangGraph"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [
@@ -16,15 +16,15 @@ authors = [
 keywords = ["langgraph", "aerospike", "store"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Database",
 ]
 dependencies = [
   "langgraph>=1.0",
-  "aerospike>=15.0",
+  "aerospike-sdk~=1.1.0",
 ]
 
 [project.optional-dependencies]

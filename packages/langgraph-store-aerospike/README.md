@@ -4,16 +4,19 @@ Store LangGraph state and data in Aerospike using the provided `AerospikeStore`.
 
 ## Installation
 
+Requires Python 3.11+ and Aerospike Server 8.2.0+. The package installs `aerospike-sdk` 1.1.x from PyPI (tested with 1.1.0). Vector search has additional server requirements (see below).
+
 ```bash
 pip install -U langgraph-store-aerospike
 ```
 
 ## Usage
 
-1. Bring up Aerospike locally using prebuilt [Aerospike Docker Image](https://hub.docker.com/_/aerospike):
+1. Bring up Aerospike locally using the prebuilt [Aerospike Docker Image](https://hub.docker.com/_/aerospike):
 
 ```bash
-docker run -d --name aerospike -p 3000-3002:3000-3002 container.aerospike.com/aerospike/aerospike-server
+docker run -d --name aerospike -p 3000:3000 --ulimit nofile=15000:15000 \
+  -e STORAGE_GB=1 aerospike/aerospike-server:8.2.0.2
 ```
 
 2. Point the store at your cluster (Default):
@@ -29,15 +32,17 @@ docker run -d --name aerospike -p 3000-3002:3000-3002 container.aerospike.com/ae
 ```python
 from typing import TypedDict
 
-import aerospike
+from aerospike_sdk import Behavior
+from aerospike_sdk.sync import ClusterDefinition
 from langgraph.config import get_store
 from langgraph.graph import START, END, StateGraph
 
 from langgraph.store.aerospike import AerospikeStore
 
 # 1. Connect to Aerospike and build the store.
-client = aerospike.client({"hosts": [("127.0.0.1", 3000)]}).connect()
-store = AerospikeStore(client=client, namespace="test", set="langgraph_store")
+cluster = ClusterDefinition("127.0.0.1", 3000).connect()
+session = cluster.create_session(Behavior.DEFAULT)
+store = AerospikeStore(session=session, namespace="test", set="langgraph_store")
 
 
 # 2. Define a graph whose node reads and writes long-term memory.
@@ -79,3 +84,75 @@ results = store.search(("users",), filter={"favorite_food": "pizza"}, limit=10)
 # Delete an item.
 store.delete(("users", "user_123"), key="profile")
 ```
+
+### Vector Similarity Search
+
+Store item embeddings and search by semantic similarity:
+
+```python
+from aerospike_sdk import Behavior
+from aerospike_sdk.sync import ClusterDefinition
+from langgraph.store.aerospike import AerospikeStore
+
+cluster = ClusterDefinition("127.0.0.1", 3000).connect()
+session = cluster.create_session(Behavior.DEFAULT)
+store = AerospikeStore(session=session, namespace="test", set="langgraph_store")
+
+# Put an item with an embedding
+embedding = [0.1, 0.2, 0.3, 0.4]  # 4-dimensional embedding
+store.put(
+    namespace=("documents",),
+    key="doc_123",
+    value={
+        "title": "Aerospike Vector Search",
+        "text": "Learn to search by similarity...",
+        "__embedding__": embedding,  # Special key for embeddings
+    },
+)
+
+# Search by semantic similarity
+query_embedding = [0.15, 0.25, 0.35, 0.45]  # Query embedding
+results = store.search(
+    ("documents",),
+    query=query_embedding,  # Pass embedding as query
+    limit=5,  # Top-5 results
+)
+
+# Results are ranked by distance (highest score = most similar)
+for item in results:
+    print(f"Key: {item.key}, Similarity: {item.score:.4f}")
+```
+
+On an existing item, omit `__embedding__` to keep its embedding, or pass
+`"__embedding__": None` in the value to remove its embedding without deleting
+the item.
+
+**Distance Metrics:**
+
+By default, embeddings are ranked by cosine similarity. You can also use:
+
+```python
+# Squared Euclidean distance (lower is more similar)
+results = store.search(
+    ("documents",),
+    query={"embedding": query_embedding, "metric": "euclidean"},
+    limit=5,
+)
+
+# Dot product (for pre-normalized vectors)
+results = store.search(
+    ("documents",),
+    query={"embedding": query_embedding, "metric": "dotproduct"},
+    limit=5,
+)
+```
+
+**Requirements:**
+
+- Aerospike Server 8.2.1+ with vector and Top-K support on every node. See `VECTOR_SEARCH.md` in the [store source directory](https://github.com/aerospike/langgraph-aerospike/tree/main/packages/langgraph-store-aerospike) for a Docker example and capability checks.
+
+**Limitations:**
+
+- Exact Top-K ranks matching records on the server, with no ANN/HNSW index or unranked fallback. Pagination is limited to the first 1,000 ranked results.
+- FLOAT32 embeddings only
+- Single embedding per record (stored in `embedding` bin)

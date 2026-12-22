@@ -1,3 +1,9 @@
+from unittest.mock import Mock
+
+import pytest
+from aerospike_sdk import DataSet
+from aerospike_sdk.sync import Session
+from langgraph.store.aerospike import AerospikeStore
 from langgraph.store.base import GetOp, ListNamespacesOp, MatchCondition, PutOp, SearchOp
 
 
@@ -28,6 +34,29 @@ def test_get_missing_item(store):
     assert item is None
 
 
+@pytest.mark.parametrize("ttl", [0.0, 0.01])
+def test_write_ttl_has_one_second_minimum(ttl):
+    session = Mock(spec=Session)
+    builder = session.upsert.return_value
+    store = AerospikeStore(session=session, namespace="test")
+
+    store.put(("short",), "k", {"v": 1}, ttl=ttl)
+
+    builder.expire_record_after_seconds.assert_called_once_with(1)
+    builder.expire_record_after_seconds.return_value.execute.assert_called_once_with()
+
+
+def test_null_embedding_on_scalar_record(store, session, namespace):
+    key = DataSet.of(namespace, store.set).id("scalar|k")
+    # Explicit null works on a new item and on an existing item without a vector,
+    # even on servers that do not support VECTOR bins.
+    for value in (1, 2):
+        store.put(("scalar",), "k", {"v": value, "__embedding__": None})
+        record = session.get(key)
+        assert record.bins["value"] == {"v": value}
+        assert "embedding" not in record.bins
+
+
 def test_batch_operations(store):
     """Test mixing Put and Get in a batch."""
     ns = ("memories",)
@@ -45,6 +74,24 @@ def test_batch_operations(store):
     assert len(results) == 2
     assert results[0].value == {"v": 1}
     assert results[1].value == {"v": 2}
+
+
+def test_batch_get_repeated_key_uses_first_refresh_preference(store, session, namespace):
+    ns = ("memories",)
+    store.ttl_config = {"default_ttl": 2, "refresh_on_read": False}
+    store.put(ns, "k", {"v": 1}, ttl=0.5)
+
+    first, missing, repeated = store.batch(
+        [
+            GetOp(ns, "k", refresh_ttl=False),
+            GetOp(ns, "missing"),
+            GetOp(ns, "k", refresh_ttl=True),
+        ]
+    )
+    assert first is not None and first.value == {"v": 1}
+    assert missing is None
+    assert repeated is not None and repeated.value == {"v": 1}
+    assert 0 < session.get(DataSet.of(namespace, store.set).id("memories|k")).ttl <= 30
 
 
 def test_delete_item(store):

@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
 
@@ -39,7 +39,7 @@ jobs:
           token: ${{ secrets.LOCKFILE_PR_TOKEN }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           enable-cache: true
 
@@ -67,5 +67,5 @@ jobs:
 
             CI on this PR will verify the upgraded dependencies still
             pass lint, type-check, and the Aerospike-backed test
-            matrix (Python 3.10 and 3.13). Merge if green; otherwise
+            matrix (Python 3.11 and 3.13). Merge if green; otherwise
             investigate the failing dependency before merging.
