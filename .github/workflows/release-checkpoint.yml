@@ -97,9 +97,8 @@ jobs:
 
   artifacts-cicd:
     needs: version
-    uses: aerospike/shared-workflows/.github/workflows/reusable_artifacts-cicd.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_artifacts-cicd.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
-      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
       jf-project: connect
       jf-build-name: langgraph-checkpoint-aerospike
       version: ${{ needs.version.outputs.version }}
@@ -131,9 +130,8 @@ jobs:
   create-release-bundle:
     needs: [version, artifacts-cicd]
     if: needs.version.outputs.is-release == 'true'
-    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
-      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
       jf-project: connect
       jf-build-names: ${{ needs.artifacts-cicd.outputs.jf-build-name }}:${{ needs.artifacts-cicd.outputs.jf-build-id }}
       jf-bundle-name: langgraph-checkpoint-aerospike
@@ -142,9 +140,8 @@ jobs:
 
   promote-dev:
     needs: create-release-bundle
-    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
-      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
       jf-project: connect
       jf-bundle-name: langgraph-checkpoint-aerospike
       version: ${{ needs.create-release-bundle.outputs.bundle-version }}
@@ -152,9 +149,8 @@ jobs:
 
   promote-test:
     needs: [create-release-bundle, promote-dev]
-    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@f7d1ce30b376733a51ea05b99f20646d0e248afc # unreleased main after v5.0.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
-      gh-workflows-ref: f7d1ce30b376733a51ea05b99f20646d0e248afc # must match the @ref above
       jf-project: connect
       jf-bundle-name: langgraph-checkpoint-aerospike
       version: ${{ needs.create-release-bundle.outputs.bundle-version }}
